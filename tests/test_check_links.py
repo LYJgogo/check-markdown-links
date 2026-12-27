@@ -23,15 +23,19 @@ class CheckLinksTests(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding="utf-8")
 
-    def scan(self, *args, status=0, cwd=None):
+    def run_checker(self, *args, status=0, cwd=None, python_args=()):
         result = subprocess.run(
-            [sys.executable, str(CHECKER), "--json", *args],
+            [sys.executable, *python_args, str(CHECKER), *args],
             cwd=cwd or self.root,
             capture_output=True,
             encoding="utf-8",
             timeout=15,
         )
         self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+        return result
+
+    def scan(self, *args, status=0, cwd=None):
+        result = self.run_checker("--json", *args, status=status, cwd=cwd)
         report = json.loads(result.stdout)
         if status != 2:
             self.assertEqual(report["errors"], [])
@@ -89,6 +93,23 @@ class CheckLinksTests(unittest.TestCase):
         self.assertEqual(report["files"], 1)
         self.assertEqual(report["checked"], 0)
         self.assertEqual(report["skipped"], [])
+
+    def test_empty_image_paths_are_reported_at_each_use(self):
+        self.write(
+            "README.md",
+            "[]() ![icon](#icon) `![example]()`\n"
+            "![logo]()\n"
+            "![logo](<>)\n"
+            "![logo][empty]\n\n"
+            "[empty]: <>\n",
+        )
+        report = self.scan(status=1)
+        self.assertEqual(report["checked"], 3)
+        self.assertCountEqual([issue["line"] for issue in report["issues"]], [2, 3, 4])
+        for issue in report["issues"]:
+            self.assertEqual(issue["kind"], "image")
+            self.assertEqual(issue["reason"], "empty-image-path")
+            self.assertEqual(issue["target"], "")
 
     def test_outside_root_is_reported_separately(self):
         self.write("docs/index.md", "[outside](../../elsewhere.md)\n")
@@ -153,6 +174,21 @@ class CheckLinksTests(unittest.TestCase):
     def test_missing_input_is_a_scan_error(self):
         report = self.scan("not-here.md", status=2)
         self.assertTrue(report["errors"])
+
+    def test_missing_parser_gives_install_hint_in_both_formats(self):
+        for args in (("--json",), ()):
+            with self.subTest(args=args):
+                result = self.run_checker(*args, status=2, python_args=("-I", "-S"))
+                self.assertNotIn("Traceback", result.stdout + result.stderr)
+                if args:
+                    report = json.loads(result.stdout)
+                    self.assertEqual((report["files"], report["checked"]), (0, 0))
+                    self.assertEqual((report["issues"], report["skipped"]), ([], []))
+                    message = "\n".join(report["errors"])
+                else:
+                    message = result.stderr
+                self.assertIn("pip", message)
+                self.assertIn("markdown-it-py", message)
 
 
 if __name__ == "__main__":

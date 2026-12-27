@@ -10,19 +10,25 @@ import re
 import sys
 from urllib.parse import unquote
 
-from markdown_it import MarkdownIt
-from markdown_it.rules_inline import image, link
-
-
 EXTENSIONS = {".md", ".markdown", ".mdown", ".mkd"}
 EXCLUDE = {".git", ".hg", ".svn", ".venv", "venv", "node_modules", "__pycache__"}
 SCHEME = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
 
 
-class PathParser(MarkdownIt):
-    def normalizeLink(self, url):
-        # Preserve the author's Unicode spelling and percent escapes in reports.
-        return url
+def create_parser():
+    # Defer imports so --help and error reports work before installation.
+    from markdown_it import MarkdownIt
+    from markdown_it.rules_inline import image, link
+
+    class PathParser(MarkdownIt):
+        def normalizeLink(self, url):
+            # Preserve the author's Unicode spelling and percent escapes in reports.
+            return url
+
+    parser = PathParser("commonmark").enable("table")
+    parser.inline.ruler.at("link", with_position(link, "link_open"))
+    parser.inline.ruler.at("image", with_position(image, "image"))
+    return parser
 
 
 def with_position(rule, kind):
@@ -53,7 +59,10 @@ def destinations(parser, text):
             is_image = token.type == "image"
             target = token.attrs["src" if is_image else "href"]
             path = target.partition("#")[0].partition("?")[0]
-            if path and not path.startswith("//") and not SCHEME.match(path):
+            if path.startswith("//") or SCHEME.match(path):
+                continue
+            # An empty image source is an error. Fragment-only URLs stay out of scope.
+            if path or (is_image and not target):
                 yield line, target, path, is_image
 
 
@@ -64,6 +73,8 @@ def names(directory):
 
 
 def check_path(root, source, path, is_image):
+    if is_image and not path.strip():
+        return "empty-image-path"
     try:
         path = unquote(path, errors="strict").replace("\\", "/")
     except UnicodeDecodeError:
@@ -136,9 +147,17 @@ def scan(root, paths):
         result["errors"].append(f"{root}: expected a project directory")
         return result
 
-    parser = PathParser("commonmark").enable("table")
-    parser.inline.ruler.at("link", with_position(link, "link_open"))
-    parser.inline.ruler.at("image", with_position(image, "image"))
+    try:
+        parser = create_parser()
+    except ModuleNotFoundError as exc:
+        if exc.name not in {"markdown_it", "mdurl"}:
+            raise
+        requirements = Path(__file__).with_name("requirements.txt")
+        result["errors"].append(
+            f'Missing {exc.name}. Install markdown-it-py and its dependencies with '
+            f'python -m pip install -r "{requirements}"'
+        )
+        return result
     names.cache_clear()
     for file in sources(root, paths, result["errors"]):
         source = file.relative_to(root)
@@ -172,7 +191,7 @@ def main():
     else:
         for key in ("issues", "skipped"):
             for item in result[key]:
-                print("{file}:{line}: {reason} ({kind}) {target}".format(**item))
+                print("{file}:{line}: {reason} ({kind}) {target}".format(**item).rstrip())
         for error in result["errors"]:
             print(f"error: {error}", file=sys.stderr)
         print(f"{result['files']} files, {result['checked']} local paths, "
